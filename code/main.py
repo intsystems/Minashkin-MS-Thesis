@@ -1,10 +1,9 @@
-import torch
+import argparse
 import os
+import torch
 
-from torch.jit import save
-
-from eqm import EqMTrainer, EqMSampler
-from fid import reference_from_test_loader
+from eqm import EqMTrainer, SFEqMTrainer, EqMSampler
+from sf_eqm import SFEqMSampler
 from visualizations import (
     plot_training_curve,
     visualize_samples,
@@ -16,176 +15,115 @@ from visualizations import (
 
 
 class Config:
-    batch_size = 32
-    num_workers = 1
+    dataset = "mnist"  # "mnist" or "cifar10"
+    method = "sf_eqm"  # "eqm" or "sf_eqm"
+    batch_size = 128
+    num_workers = 0
 
-    model_type = "unet"  # "unet" or "mlp"
-    hidden_dim = 128
+    model_type = "resunet"  # "resunet", "unet", or "mlp"
+    hidden_dim = 64
+    emb_dim = 128
+    rg_scales = 7
+    clean_anchor_weight = 0.02
 
-    epochs = 4 # 20
-    lr = 1e-4
+    epochs = 15
+    lr = 3e-4
     grad_clip = 1.0
 
-    c_type = "linear"  # "linear", "truncated", "piecewise"
+    c_type = "finite_time"  # "linear", "truncated", "piecewise", "smooth", "finite_time"
     c_a = 0.8
     c_b = 2.0
-    c_q = 1.0
-    grad_multiplier = 4.0
+    grad_multiplier = 1.0
 
-    gamma_schedule = "beta" # "uniform", "linear_decay", "linear_grow", "beta"
-
-    sample_steps = 50
-    step_size = 0.01
+    sample_steps = 4
+    step_size = 0.02
     nesterov_mu = 0.35
-    adaptive_threshold = 0.1
+    adaptive_threshold = 0.05
 
-    # device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    device = torch.device("mps" if torch.mps.is_available() else "cpu")
+    device = torch.device(
+        "cuda" if torch.cuda.is_available()
+        else ("mps" if torch.backends.mps.is_available() else "cpu")
+    )
 
     n_samples = 64
-
-    # Per-frame FID on GIFs (many Inception passes — slow); PNG titles still use FID when real_ref is passed.
-    fid_on_gif = False
-
-    log_interval = 5
-    vis_interval = 1
+    log_interval = 20
+    vis_interval = 5
     save_dir = "../figures"
-
-    load_checkpoint_path = None  # code/eqm.pth
-    # load_checkpoint_path = "eqm_mnist_12epochs.pth"
-    save_checkpoint_path = "eqm_mnist_beta_4epoch.pth"
-
-config = Config()
-os.makedirs(config.save_dir, exist_ok=True)
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Train EqM or SF-EqM on MNIST/CIFAR-10")
+    parser.add_argument("--method", choices=["eqm", "sf_eqm"], default="sf_eqm")
+    parser.add_argument("--dataset", choices=["mnist", "cifar10"], default="mnist")
+    parser.add_argument("--c-type", choices=["linear", "truncated", "piecewise", "smooth", "finite_time"], default="finite_time")
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--hidden-dim", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=128)
+    args = parser.parse_args()
+
+    config = Config()
+    config.method = args.method
+    config.dataset = args.dataset
+    config.c_type = args.c_type
+    config.epochs = args.epochs
+    config.hidden_dim = args.hidden_dim
+    config.batch_size = args.batch_size
+    if config.c_type in ("truncated", "smooth", "piecewise"):
+        config.grad_multiplier = 4.0
+    os.makedirs(config.save_dir, exist_ok=True)
+
     print(f"Using device: {config.device}")
+    img_shape = (1, 28, 28) if config.dataset == "mnist" else (3, 32, 32)
 
-    config_dict = {
-        "batch_size": config.batch_size,
-        "model_type": config.model_type,
-        "hidden_dim": config.hidden_dim,
-        "epochs": config.epochs,
-        "lr": config.lr,
-        "grad_clip": config.grad_clip,
-        "c_type": config.c_type,
-        "c_a": config.c_a,
-        "c_b": config.c_b,
-        "c_q": config.c_q,
-        "gamma_schedule": getattr(config, 'gamma_schedule', 'uniform'), # Добавить сюда
-        "grad_multiplier": config.grad_multiplier,
-        "sample_steps": config.sample_steps,
-        "step_size": config.step_size,
-        "nesterov_mu": config.nesterov_mu,
-        "adaptive_threshold": config.adaptive_threshold,
-        "n_samples": config.n_samples,
-        "fid_on_gif": config.fid_on_gif,
-        "save_dir": config.save_dir,
-        "load_checkpoint_path": config.load_checkpoint_path,
-        "save_checkpoint_path": config.save_checkpoint_path,
-    }
-    print(f"Configuration: {config_dict}")
-
-    trainer = EqMTrainer(config)
-
-    if config.load_checkpoint_path:
-        trainer.load_checkpoint(config.load_checkpoint_path)
-    else:
-        grad_norms = []
-
-        print("Starting training...")
+    if config.method == "sf_eqm":
+        trainer = SFEqMTrainer(config)
+        print(f"Training SF-EqM on {config.dataset} for {config.epochs} epochs...")
         for epoch in range(config.epochs):
             avg_loss = trainer.train_epoch(epoch)
+            print(f"Epoch {epoch}: Loss={avg_loss:.6f}")
 
-            if epoch % config.vis_interval == 0:
-                avg_grad_norm = trainer.validate()
-                grad_norms.append(avg_grad_norm)
-                print(
-                    f"Epoch {epoch}: Loss={avg_loss:.6f}, Grad Norm at Real Data={avg_grad_norm:.6f}"
-                )
-
-        torch.save(trainer.model.state_dict(), config.save_checkpoint_path)
-
+        ckpt_path = f"sf_eqm_{config.dataset}.pth"
+        torch.save(trainer.ema_model.state_dict(), ckpt_path)
         plot_training_curve(trainer, config)
 
-    print("\nGenerating samples...")
-    sampler = EqMSampler(trainer.model, config)
+        sampler = SFEqMSampler(trainer.ema_model)
+        init_samples = torch.randn(config.n_samples, *img_shape, device=config.device)
+        for k in [1, 2, 4, 8]:
+            samples = sampler.sample(init_samples.clone(), steps=k)
+            visualize_samples(
+                samples,
+                f"SF-EqM {config.dataset.upper()} ({k} NFE)",
+                f"samples_sfeqm_{config.dataset}_nfe{k}.png",
+                config,
+            )
+        print(f"Saved SF-EqM checkpoint to {ckpt_path} and samples to {config.save_dir}")
+    else:
+        trainer = EqMTrainer(config)
+        print(f"Training EqM ({config.c_type}) on {config.dataset} for {config.epochs} epochs...")
+        for epoch in range(config.epochs):
+            avg_loss = trainer.train_epoch(epoch)
+            if epoch % config.vis_interval == 0:
+                avg_grad_norm = trainer.validate()
+                print(f"Epoch {epoch}: Loss={avg_loss:.6f}, Grad Norm at Real Data={avg_grad_norm:.6f}")
 
-    init_samples = torch.randn(config.n_samples, 1, 28, 28).to(config.device)
-    real_ref = reference_from_test_loader(trainer, config.n_samples)
+        ckpt_path = f"eqm_{config.c_type}_{config.dataset}.pth"
+        torch.save(trainer.ema_model.state_dict(), ckpt_path)
+        plot_training_curve(trainer, config)
 
-    print("\nSampling with Vanilla Gradient Descent...")
-    samples_gd, trajectory_gd = sampler.sample_gd(
-        init_samples.clone(), steps=50, return_trajectory=True
-    )
-    visualize_samples(
-        samples_gd,
-        "Samples - Vanilla GD",
-        "samples_gd.png",
-        config,
-        real_ref=real_ref,
-        device=config.device,
-    )
+        sampler = EqMSampler(trainer.ema_model, config)
+        init_samples = torch.randn(config.n_samples, *img_shape, device=config.device)
+        samples_gd, trajectory_gd = sampler.sample_gd(init_samples.clone(), steps=50, return_trajectory=True)
+        visualize_samples(samples_gd, "Samples - Vanilla GD", "samples_gd.png", config)
+        visualize_sampling_trajectory_animation(trajectory_gd, "sampling_trajectory.gif", config)
 
-    print("\nCreating sampling trajectory animation...")
-    visualize_sampling_trajectory_animation(
-        trajectory_gd,
-        "sampling_trajectory.gif",
-        config,
-        real_ref=real_ref,
-        device=config.device,
-    )
+        samples_nag, _ = sampler.sample_nag(init_samples.clone(), steps=50, return_trajectory=True)
+        visualize_samples(samples_nag, "Samples - NAG-GD", "samples_nag.png", config)
+        compare_sampling_algorithms_animation(trainer.ema_model, config, init_samples.clone())
+        compare_step_sizes_animation(trainer.ema_model, config, init_samples.clone())
+        if config.dataset == "mnist":
+            test_partial_denoising(trainer.ema_model, config)
+        print(f"\nAll results saved to: {config.save_dir}")
 
-    print("\nSampling with NAG-GD...")
-    samples_nag, trajectory_nag = sampler.sample_nag(
-        init_samples.clone(), steps=50, return_trajectory=True
-    )
-    visualize_samples(
-        samples_nag,
-        "Samples - NAG-GD",
-        "samples_nag.png",
-        config,
-        real_ref=real_ref,
-        device=config.device,
-    )
-
-    print("\nCreating GD vs NAG comparison animation...")
-    compare_sampling_algorithms_animation(
-        trainer.model,
-        config,
-        init_samples.clone(),
-        real_ref=real_ref,
-        device=config.device,
-    )
-
-    print("\nSampling with Adaptive Compute...")
-    samples_adaptive, steps_used = sampler.sample_adaptive(init_samples.clone())
-    visualize_samples(
-        samples_adaptive,
-        f"Samples - Adaptive (avg {steps_used:.1f} steps)",
-        "samples_adaptive.png",
-        config,
-        real_ref=real_ref,
-        device=config.device,
-    )
-    print(f"Average steps used: {steps_used:.1f}")
-
-    print("\nCreating step size comparison animation...")
-    compare_step_sizes_animation(
-        trainer.model,
-        config,
-        init_samples.clone(),
-        real_ref=real_ref,
-        device=config.device,
-    )
-
-    print("\nTesting partial denoising...")
-    test_partial_denoising(
-        trainer.model, config, real_ref=real_ref, device=config.device
-    )
-
-    print(f"\nAll results saved to: {config.save_dir}")
 
 
 if __name__ == "__main__":
