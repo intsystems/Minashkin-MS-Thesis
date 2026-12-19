@@ -7,6 +7,7 @@ import torchvision.transforms as transforms
 from torch.utils.data import DataLoader
 import tqdm
 from typing import Tuple
+import os
 
 from models import UNet, MLPNet
 from sf_eqm import (
@@ -18,22 +19,25 @@ from sf_eqm import (
 )
 
 
-def get_c_function(c_type: str, a: float = 0.8, b: float = 2.0):
+def get_c_function(c_type: str, a: float = 0.8, b: float = 2.0, q: float = 1.0):
     if c_type == "linear":
+
         def c(gamma):
-            return 1 - gamma
+            return (1 - gamma) ** q
 
     elif c_type == "truncated":
+
         def c(gamma):
-            return torch.where(gamma <= a,
-                             torch.ones_like(gamma),
-                             (1 - gamma) / (1 - a))
+            return torch.where(
+                gamma <= a, torch.ones_like(gamma), (1 - gamma) / (1 - a)
+            )
 
     elif c_type == "piecewise":
+
         def c(gamma):
-            return torch.where(gamma <= a,
-                             b - (b - 1) / a * gamma,
-                             (1 - gamma) / (1 - a))
+            return torch.where(
+                gamma <= a, b - (b - 1) / a * gamma, (1 - gamma) / (1 - a)
+            )
 
     elif c_type == "smooth":
         def c(gamma):
@@ -234,13 +238,32 @@ class SFEqMTrainer:
         return avg_loss
 
 
+    def load_checkpoint(self, checkpoint_path):
+        """Load model weights from checkpoint."""
+        if os.path.exists(checkpoint_path):
+            print(f"Loading checkpoint from {checkpoint_path}")
+            self.model.load_state_dict(
+                torch.load(checkpoint_path, map_location=self.config.device)
+            )
+            print("Checkpoint loaded successfully")
+        else:
+            print(
+                f"Warning: Checkpoint file {checkpoint_path} not found. Starting from scratch."
+            )
+
+
 class EqMSampler:
     def __init__(self, model, config=None):
         self.model = model
         self.config = config
 
-    def sample_gd(self, init_samples: torch.Tensor, steps: int = None,
-                  step_size: float = None, return_trajectory: bool = False) -> torch.Tensor:
+    def sample_gd(
+        self,
+        init_samples: torch.Tensor,
+        steps: int = None,
+        step_size: float = None,
+        return_trajectory: bool = False,
+    ) -> torch.Tensor:
         if steps is None:
             steps = self.config.sample_steps
         if step_size is None:
@@ -259,9 +282,14 @@ class EqMSampler:
 
         return (x, trajectory) if return_trajectory else x
 
-    def sample_nag(self, init_samples: torch.Tensor, steps: int = None,
-                   step_size: float = None, mu: float = None,
-                   return_trajectory: bool = False) -> torch.Tensor:
+    def sample_nag(
+        self,
+        init_samples: torch.Tensor,
+        steps: int = None,
+        step_size: float = None,
+        mu: float = None,
+        return_trajectory: bool = False,
+    ) -> torch.Tensor:
         if steps is None:
             steps = self.config.sample_steps
         if step_size is None:
